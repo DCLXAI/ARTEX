@@ -159,8 +159,111 @@ func (a *Asset) InterceptLabel() string {
 	return fmt.Sprintf("资产#%d[%s] %s", a.ID, a.Type, target)
 }
 
-// hasEnabledRule 判断规则集里是否存在任一启用规则。
-func hasEnabledRule(rules []AssetInterceptRule) bool {
+// matchAllowRules 判断候选串是否命中任一启用的【允许】规则。
+//
+// 允许规则是授权边界，不能沿用拦截规则的子串匹配：允许 example.com 时，子串匹配会把
+// example.com.evil.net、notexample.com 以及 https://evil.net/?x=example.com 一并放行。
+// 因此这里按边界匹配，宁可漏放（用户补一条规则即可）也不误放。
+func matchAllowRules(rules []AssetInterceptRule, domains, ips, urls []string) bool {
+	for _, r := range rules {
+		if r.Enabled && matchAllowOne(r, domains, ips, urls) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchAllowOne(r AssetInterceptRule, domains, ips, urls []string) bool {
+	p := strings.TrimSpace(r.Pattern)
+	if p == "" {
+		return false
+	}
+	switch r.Kind {
+	case "fuzzy_domain":
+		for _, d := range domains {
+			if AllowDomainMatch(p, d) {
+				return true
+			}
+		}
+		return false
+	case "fuzzy_ip":
+		for _, ip := range ips {
+			if AllowIPMatch(p, ip) {
+				return true
+			}
+		}
+		return false
+	case "fuzzy_url":
+		host := AllowURLHost(p)
+		for _, u := range urls {
+			if !strings.Contains(strings.ToLower(u), strings.ToLower(p)) {
+				continue
+			}
+			if host == "" { // 只写了路径的规则：本身就不限定主机
+				return true
+			}
+			if pu, err := url.Parse(strings.TrimSpace(u)); err == nil && AllowDomainMatch(host, pu.Hostname()) {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := matchOne(r, domains, ips, urls)
+	return ok
+}
+
+// AllowDomainMatch 判断域名是否落在允许规则的模糊域名内：带点的 pattern 视为域名，只匹配
+// 自身及其子域；不带点的（如 "staging"）仍按子串匹配。
+func AllowDomainMatch(pattern, domain string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	p = strings.TrimPrefix(strings.TrimPrefix(p, "*"), ".")
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if p == "" || d == "" {
+		return false
+	}
+	if !strings.Contains(p, ".") {
+		return strings.Contains(d, p)
+	}
+	return d == p || strings.HasSuffix(d, "."+p)
+}
+
+// AllowIPMatch 判断 IP 是否落在允许规则的模糊 IP 内，按段边界做前缀匹配：
+// "10.0.0." 与 "10.0.0" 匹配 10.0.0.x，但不匹配 10.0.01.x / 110.0.0.x。
+func AllowIPMatch(pattern, ip string) bool {
+	p, v := strings.TrimSpace(pattern), strings.TrimSpace(ip)
+	if p == "" || v == "" {
+		return false
+	}
+	if v == p {
+		return true
+	}
+	if !strings.HasSuffix(p, ".") && !strings.HasSuffix(p, ":") {
+		if strings.Contains(p, ":") {
+			p += ":"
+		} else {
+			p += "."
+		}
+	}
+	return strings.HasPrefix(v, p)
+}
+
+// AllowURLHost 取 URL 类允许规则所限定的主机；规则只写了路径（如 "/api/"）时返回空串。
+func AllowURLHost(pattern string) string {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if i := strings.Index(p, "://"); i >= 0 {
+		p = p[i+3:]
+	} else if strings.HasPrefix(p, "/") {
+		return ""
+	}
+	u, err := url.Parse("http://" + p)
+	if err != nil || (!strings.Contains(u.Hostname(), ".") && !strings.Contains(u.Hostname(), ":") && u.Hostname() != "localhost") {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// HasEnabledRule 判断规则集里是否存在任一启用规则。
+func HasEnabledRule(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
 		if r.Enabled {
 			return true
@@ -186,8 +289,8 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
-	if hasEnabledRule(allowRules) {
-		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
+	if HasEnabledRule(allowRules) {
+		if !matchAllowRules(allowRules, domains, ips, urls) {
 			return AssetGateDecision{Allowed: false, Reason: "不在任务允许(白名单)范围内，不允许测试"}
 		}
 	}
@@ -211,6 +314,24 @@ func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 	return s.db.ListAssetInterceptRules()
 }
 
+// ScopeRules 汇总一次运行适用的范围规则：拦截 = 全局 ∪ 各任务 block，允许 = 各任务 allow
+// 之并。taskIDs 为空时只有全局拦截规则（非任务会话）。合并触发会让一次运行对应多个任务。
+func (s *AssetStore) ScopeRules(taskIDs []int64) (block, allow []AssetInterceptRule, err error) {
+	block, err = s.db.ListAssetInterceptRules()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, id := range taskIDs {
+		tb, ta, err := s.TaskInterceptRulesSplit(id)
+		if err != nil {
+			return nil, nil, err
+		}
+		block = append(block, tb...)
+		allow = append(allow, ta...)
+	}
+	return block, allow, nil
+}
+
 // CheckAssetsIntercept 按 id 载入资产，逐个执行「先拦截后允许」闸门判定，返回所有
 // 被拒的资产。拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow（仅本任务）。
 // 无 id 时快速返回。用全局 GetByIDs（不受任务范围过滤）以保证拦截不被 scope 削弱。
@@ -218,21 +339,12 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	blockRules, err := s.db.ListAssetInterceptRules()
+	blockRules, allowRules, err := s.ScopeRules([]int64{taskID})
 	if err != nil {
 		return nil, err
 	}
-	var allowRules []AssetInterceptRule
-	if taskID > 0 {
-		tb, ta, err := s.TaskInterceptRulesSplit(taskID)
-		if err != nil {
-			return nil, err
-		}
-		blockRules = append(blockRules, tb...)
-		allowRules = ta
-	}
 	// 既无拦截规则、也无启用的允许规则 → 无需判定，全部放行。
-	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
+	if len(blockRules) == 0 && !HasEnabledRule(allowRules) {
 		return nil, nil
 	}
 	assets, err := s.GetByIDs(ids)

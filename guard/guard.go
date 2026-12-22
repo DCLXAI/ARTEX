@@ -1,8 +1,7 @@
 // Package guard implements the safety boundary layer (docs §11): an audit log,
 // user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
 // Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
+// Target scope is enforced here too (WithScope, package scope). Destructive/exfil gating is no longer hard-coded here — it lives in the
 // DB intercept rules (seeded as ordinary [内置] rules, so users can disable or
 // delete them), evaluated via applyIntercept.
 package guard
@@ -34,6 +33,21 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	scope       ScopeChecker           // optional; nil disables target scope checks
+}
+
+// ScopeChecker decides whether a tool call stays within the asset block/allow
+// rules of the task it runs for. It returns the reason for refusing, or "".
+type ScopeChecker interface {
+	CheckTool(ctx context.Context, tool string, input json.RawMessage) string
+}
+
+// WithScope adds target scope enforcement. It runs before, and independently of,
+// the intercept rules: neither an allow rule nor the tool switchboard on the
+// intercept page can wave through a target the task may not touch.
+func (g *Guard) WithScope(s ScopeChecker) *Guard {
+	g.scope = s
+	return g
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -73,6 +87,17 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
+	}
+	if g.scope != nil {
+		if reason := g.scope.CheckTool(ctx, ev.ToolName, ev.Input); reason != "" {
+			if g.interceptor != nil {
+				ctx := intercept.WithCall(ctx, ev.ToolName, ev.Input)
+				g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), intercept.Decision{
+					Action: "deny", RuleName: "任务范围", Message: "[范围] " + reason,
+				}, ev.ToolName, ev.Input, "denied")
+			}
+			return g.block(ev.ToolName, systemBlockMessage(reason), cmd)
+		}
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)

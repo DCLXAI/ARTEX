@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/scope"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -327,4 +328,63 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal("seed overwrote prompt", prompt, err)
 	}
 	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
+}
+
+// A retest runs as a chat conversation, but it attacks the finding's target, so
+// it is held to the scope of the task that found it.
+func TestRetestInheritsTaskScope(t *testing.T) {
+	s, _ := newRetestServer(t)
+	pg := s.m.pg
+	s.m.assets = pg.Assets()
+	s.m.interceptor = intercept.New(pg)
+	s.m.scope = scope.New(s.m.assets, nil)
+	t.Cleanup(s.m.scope.Close)
+	task, err := pg.CreateTaskWithOptions("retest scope", "goal", db.TaskCreateOptions{
+		InterceptRules: []db.TaskInterceptRuleInput{{Enabled: true, Action: "allow", Kind: "fuzzy_domain", Pattern: "corp.example"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, err := pg.AddFinding(task.ID, 0, "retest-scope", "复测范围", "high", "summary", "proof", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		waitRetestIdle(t, s)
+		_, _ = pg.Exec(`DELETE FROM intercept_pending WHERE conversation_id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = pg.DeleteFinding(fid)
+		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+	})
+	var calls atomic.Int32
+	told := make(chan string, 1)
+	setRetestProvider(s, retestProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		switch calls.Add(1) {
+		case 1:
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "c", Name: "Bash", Input: json.RawMessage(`{"command":"nmap evil.test"}`)}}}, "tool_use", llm.Usage{}, nil
+		case 2:
+			raw, _ := json.Marshal(req.Messages)
+			told <- string(raw)
+		}
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}, "end_turn", llm.Usage{}, nil
+	}})
+	s.chatAgent.SetGuard(s.chatGuard())
+	s.chatAgent.SetTaskProxy(s.m.TaskProxy)
+	if w := retestRequest(s.startFindingRetest, http.MethodPost, fid, `{}`); w.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	select {
+	case msg := <-told:
+		if !strings.Contains(msg, "平台管控") || !strings.Contains(msg, "evil.test") {
+			t.Fatalf("复测命令未按任务范围拦截：%s", msg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("复测未执行")
+	}
+	waitRetestIdle(t, s)
+	// The refusal is on record like any other platform decision.
+	var n int
+	if err := pg.QueryRow(`SELECT count(*) FROM intercept_pending WHERE status='denied' AND reason LIKE '[范围]%' AND conversation_id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("拦截记录 %d 条，期望 1（%v）", n, err)
+	}
 }

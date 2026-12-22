@@ -10,6 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/scope"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -109,7 +112,7 @@ print("port=" + str(a["port"]))
 
 // TestRunHTTPTool functionally exercises the http executor against a local server:
 // method/url/header/body templates are rendered from params, the request is sent,
-// and the response status+body are returned. No recording proxy → s.m untouched.
+// and the response status+body are returned.
 func TestRunHTTPTool(t *testing.T) {
 	var gotMethod, gotAuth, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +131,7 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
+	res, err := scopedToolServer(t, scopeRules{}).runHTTPTool(context.Background(), execRaw,
 		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
@@ -176,12 +179,57 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	res, err := scopedToolServer(t, scopeRules{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
 	if err != nil {
 		t.Fatalf("runHTTPTool: %v", err)
 	}
 	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
+	}
+}
+
+type scopeRules struct{ block, allow []db.AssetInterceptRule }
+
+func (r scopeRules) ScopeRules([]int64) ([]db.AssetInterceptRule, []db.AssetInterceptRule, error) {
+	return r.block, r.allow, nil
+}
+
+// scopedToolServer is the least a Server needs to run custom tools.
+func scopedToolServer(t *testing.T, rules scopeRules) *Server {
+	t.Helper()
+	g := scope.New(rules, nil)
+	t.Cleanup(g.Close)
+	return &Server{m: &Manager{scope: g}}
+}
+
+// Custom tools build their command or URL from a template, so the hook that saw
+// only the parameters cannot judge them; they check the rendered result.
+func TestCustomToolsRespectTaskScope(t *testing.T) {
+	reached := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reached++; r.URL.Path == "/leave" {
+			http.Redirect(w, r, "http://evil.test/", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	s := scopedToolServer(t, scopeRules{allow: []db.AssetInterceptRule{{Enabled: true, Kind: "fuzzy_domain", Pattern: "corp.example"}}})
+	ctx := scope.WithTasks(t.Context(), 1)
+
+	cmd, _ := json.Marshal(map[string]any{"command": "echo ran; nmap {host}"})
+	res, err := s.runCommandTool(ctx, cmd, map[string]any{"host": "evil.test"}, nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "平台管控") {
+		t.Fatalf("范围外命令应被拦截：%v %s", err, res.Flatten())
+	}
+	req, _ := json.Marshal(map[string]any{"url": "http://{host}/"})
+	res, err = s.runHTTPTool(ctx, req, map[string]any{"host": "evil.test"}, nil)
+	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "平台管控") {
+		t.Fatalf("范围外 URL 应被拦截：%v %s", err, res.Flatten())
+	}
+	// The approved URL redirects out of scope: the task's gate proxy stops it.
+	req, _ = json.Marshal(map[string]any{"url": srv.URL + "/leave"})
+	res, err = s.runHTTPTool(ctx, req, map[string]any{}, nil)
+	if err != nil || reached != 1 || !strings.Contains(res.Flatten(), `"status":403`) {
+		t.Fatalf("跳转到范围外应被拦截：reached=%d %v %s", reached, err, res.Flatten())
 	}
 }

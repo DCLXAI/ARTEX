@@ -127,3 +127,33 @@ func TestAssetInterceptCandidates(t *testing.T) {
 		t.Fatalf("URL 中的 IP 应被 CIDR 命中, ips=%v rule=%+v", ips, r)
 	}
 }
+
+// 允许规则是授权边界：名字里带着白名单域名、或 URL 里提到它，都不算在范围内。
+func TestAllowRulesMatchOnBoundaries(t *testing.T) {
+	cases := []struct {
+		rule    AssetInterceptRule
+		domains []string
+		ips     []string
+		urls    []string
+		want    bool
+	}{
+		{rule("fuzzy_domain", "example.com", true), []string{"example.com"}, nil, nil, true},
+		{rule("fuzzy_domain", ".example.com", true), []string{"A.Example.com"}, nil, nil, true},
+		{rule("fuzzy_domain", "*.example.com", true), []string{"a.b.example.com"}, nil, nil, true},
+		{rule("fuzzy_domain", "example.com", true), []string{"example.com.evil.net"}, nil, nil, false},
+		{rule("fuzzy_domain", "example.com", true), []string{"notexample.com"}, nil, nil, false},
+		{rule("fuzzy_domain", "staging", true), []string{"app-staging.example.com"}, nil, nil, true},
+		{rule("fuzzy_ip", "10.0.0.", true), nil, []string{"10.0.0.7"}, nil, true},
+		{rule("fuzzy_ip", "10.0.0.1", true), nil, []string{"10.0.0.100"}, nil, false},
+		{rule("fuzzy_ip", "10.0.0", true), nil, []string{"110.0.0.1"}, nil, false},
+		{rule("fuzzy_url", "https://example.com/app", true), nil, nil, []string{"https://example.com/app/login"}, true},
+		{rule("fuzzy_url", "example.com", true), nil, nil, []string{"https://evil.net/?next=example.com"}, false},
+		{rule("fuzzy_url", "/api/", true), nil, nil, []string{"https://any.net/api/v1"}, true},
+	}
+	for _, c := range cases {
+		got := EvaluateAssetGate(nil, []AssetInterceptRule{c.rule}, c.domains, c.ips, c.urls).Allowed
+		if got != c.want {
+			t.Errorf("%s %q 对 %v%v%v = %v，期望 %v", c.rule.Kind, c.rule.Pattern, c.domains, c.ips, c.urls, got, c.want)
+		}
+	}
+}

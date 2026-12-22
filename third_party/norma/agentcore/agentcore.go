@@ -1,3 +1,5 @@
+// Modified by ScopeWeaver on 2026-12-22: expose WebFetch proxy-only mode.
+
 // Package agentcore is the public entry point of the SDK. It aggregates the
 // provider, tools, permission policy, and hooks into a stateful Session whose
 // Prompt method streams the agent loop as a range-over-func iterator. The SDK
@@ -100,6 +102,9 @@ type Options struct {
 	// pool — verifies HTTPS through a MITM proxy without disabling TLS (preferred
 	// over WebFetchInsecureTLS).
 	WebFetchCACert string
+	// WebFetchProxyOnly disables WebFetch's direct retry when the proxy fails, for
+	// hosts that use the proxy to enforce where requests may go.
+	WebFetchProxyOnly bool
 	// WebFetchInsecureTLS skips TLS verification for WebFetch (curl -k). Blunt
 	// fallback when no CA cert is available; prefer WebFetchCACert.
 	WebFetchInsecureTLS bool
@@ -281,7 +286,7 @@ func NewSession(opts Options) *Session {
 		tools = append(tools, opts.Skills.Tool())
 	}
 	if opts.EnableWebFetch {
-		tools = append(tools, tool.NewWebFetch(tool.WebFetchConfig{Proxy: opts.WebFetchProxy, CACert: opts.WebFetchCACert, InsecureTLS: opts.WebFetchInsecureTLS}))
+		tools = append(tools, tool.NewWebFetch(tool.WebFetchConfig{Proxy: opts.WebFetchProxy, CACert: opts.WebFetchCACert, ProxyOnly: opts.WebFetchProxyOnly, InsecureTLS: opts.WebFetchInsecureTLS}))
 	}
 	if opts.EnableWebSearch {
 		// A misconfigured backend (unknown name, or brave-free without a key)

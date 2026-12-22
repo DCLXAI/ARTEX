@@ -1,3 +1,6 @@
+// Modified by ScopeWeaver on 2026-12-22: let hosts that enforce policy at the proxy
+// disable the direct retry (ProxyOnly).
+
 package tool
 
 import (
@@ -28,6 +31,9 @@ type WebFetchConfig struct {
 	// InsecureTLS, keeping verification on for every other connection. Preferred
 	// over InsecureTLS; ignored when InsecureTLS is set.
 	CACert string
+	// ProxyOnly disables the direct retry after a proxy-caused failure. Set it when
+	// the proxy enforces policy: the retry would otherwise bypass it.
+	ProxyOnly bool
 	// InsecureTLS skips TLS certificate verification entirely (equivalent to
 	// curl -k). A blunt fallback when no CA cert is available; prefer CACert.
 	InsecureTLS bool
@@ -162,7 +168,7 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 	// it bypasses the configured proxy so a recording/MITM hiccup doesn't fail an
 	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass).
 	var direct *http.Client
-	if cfg.Proxy != "" {
+	if cfg.Proxy != "" && !cfg.ProxyOnly {
 		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS})
 	}
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
