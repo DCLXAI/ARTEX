@@ -158,7 +158,7 @@ export default function LoginPage() {
             <div className="space-y-0.5">
               <DialogTitle className="text-base">ARTEX 使用须知与免责声明</DialogTitle>
               <p className="text-xs text-muted-foreground">
-                版本 v1.0 · 生效日期 2026-09-18 · 请在登录前完整阅读以下全部条款
+                版本 v1.1 · 生效日期 2026-12-22 · 请在登录前完整阅读以下全部条款
               </p>
             </div>
           </DialogHeader>
@@ -199,7 +199,13 @@ export default function LoginPage() {
                 第二条 · 授权使用范围
               </h4>
               <p className="pl-7">
-                本软件仅供个人学习、代码研究、安全技术原理探讨，以及在您自行搭建的本地隔离环境中进行技术验证之用，适用于学习、学术研究、代码审阅等非攻击性、非破坏性用途。除本条明确许可的情形外，您不得将本软件用于任何其他目的。
+                您仅可将本软件用于测试以下系统：您本人或所在组织拥有并有权测试的系统（组织资产须经内部负责人批准）；系统所有者已书面授权测试的系统，且不得超出授权写明的目标、时间与手段。学习、学术研究、代码审阅及本地隔离环境中的技术验证不受此限。部署在云平台或第三方服务上的资产，还须遵守该服务商的测试政策。
+              </p>
+              <p className="pl-7">
+                测试前应为任务配置允许规则，将范围限定在上述系统内；测试生产环境前须取得系统负责人批准，并准备好备份与回滚方案。
+              </p>
+              <p className="pl-7">
+                本条及第三条由本仓库（DCLXAI/ARTEX）依据 AGPL-3.0 第 7 条在原项目条款基础上调整，不代表原作者的立场或认可。
               </p>
             </section>
 
@@ -213,9 +219,9 @@ export default function LoginPage() {
               </h4>
               <ul className="ml-7 list-decimal space-y-1.5 rounded-lg border border-destructive/20 bg-destructive/5 p-3 pl-8 text-foreground/80 marker:text-destructive/70">
                 <li>
-                  严禁对任何网站、线上服务、他人或第三方所有的联网系统发起扫描、探测、利用或攻击（无论是否已获得授权、是否为您自有资产）；
+                  严禁对非自有且未获所有者书面授权的任何网站、线上服务或联网系统发起扫描、探测、利用或攻击；
                 </li>
-                <li>严禁将本软件用于任何实际的渗透测试、攻防对抗、红蓝演练或生产环境；</li>
+                <li>严禁超出授权的目标、时间或手段进行测试；</li>
                 <li>严禁将本软件用于非法入侵、数据窃取、勒索、拒绝服务（DoS/DDoS）或任何破坏性、犯罪性活动；</li>
                 <li>严禁移除、篡改或规避本软件及其输出中的任何版权、许可或安全提示信息；</li>
                 <li>严禁从事任何违反您所在国家或地区法律、法规及监管规定的行为。</li>
