@@ -185,24 +185,21 @@ func (i *Interceptor) loadLocked() error {
 	i.cached = out
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
-	if !ok {
-		m := make(map[string]bool, len(defaultEnabledTools))
-		for _, n := range defaultEnabledTools {
-			m[n] = true
-		}
-		i.enabledTools = m
-	} else {
-		var names []string
-		if json.Unmarshal([]byte(val), &names) != nil {
-			i.enabledTools = map[string]bool{}
-		} else {
-			m := make(map[string]bool, len(names))
-			for _, n := range names {
-				m[n] = true
-			}
-			i.enabledTools = m
-		}
+	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	if err != nil {
+		i.cached = nil // both or neither: a half-loaded state must not look loaded
+		return err
+	}
+	names := defaultEnabledTools
+	if ok {
+		var saved []string
+		if json.Unmarshal([]byte(val), &saved) == nil {
+			names = saved
+		} // unreadable: keep the defaults rather than screening nothing
+	}
+	i.enabledTools = make(map[string]bool, len(names))
+	for _, n := range names {
+		i.enabledTools[n] = true
 	}
 	return nil
 }
@@ -242,7 +239,9 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			return true // cannot tell: screen it, and let Match refuse the call
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -255,14 +254,9 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		out := make([]string, len(defaultEnabledTools))
-		copy(out, defaultEnabledTools)
-		return out, nil
-	}
 	var names []string
-	if err := json.Unmarshal([]byte(val), &names); err != nil {
-		return []string{}, nil
+	if !ok || json.Unmarshal([]byte(val), &names) != nil { // same fallback as loadLocked
+		names = append(names[:0], defaultEnabledTools...)
 	}
 	return names, nil
 }
@@ -312,8 +306,9 @@ const (
 
 // Judge default values.
 const (
+	defaultJudgeEnabled          = true
 	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	defaultJudgeFailAction       = "ask"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 )
@@ -335,7 +330,7 @@ type JudgeConfig struct {
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
+		Enabled:           i.db.GetBool(settingJudgeEnabled, defaultJudgeEnabled),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
@@ -504,11 +499,13 @@ func judgeActionLabel(action string) string {
 
 // Match evaluates the rule list (priority DESC) against a tool call.
 // Returns (Decision, true) for the first matching enabled rule, or
-// (Decision{}, false) if no rule matches.
+// (Decision{}, false) if no rule matches. If the rules cannot be loaded the call
+// is denied.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
-		return Decision{}, false
+	if err != nil {
+		// Unknown rules are not the same as no rules.
+		return Decision{Action: "deny", Message: "拦截规则读取失败，已按禁止处理：" + err.Error()}, true
 	}
 	for _, r := range rules {
 		if ruleMatches(r, toolName, input) {

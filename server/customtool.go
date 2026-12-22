@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/scope"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -337,6 +338,11 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	cmd := renderTemplate(spec.Command, params, shellQuote)
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
 	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
+	// The hook that checks tool calls only saw this tool's parameters; the command
+	// they render to has to be checked here.
+	if reason := s.m.scope.CheckCommand(ctx, scope.TasksFrom(ctx), cmd); reason != "" {
+		return actool.Errorf("【ARTEX 平台管控·非目标防御】" + reason), nil
+	}
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
@@ -428,6 +434,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url 为空"), nil
 	}
+	if reason := s.m.scope.CheckURL(ctx, scope.TasksFrom(ctx), rawURL); reason != "" {
+		return actool.Errorf("【ARTEX 平台管控·非目标防御】" + reason), nil
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -442,7 +451,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
 	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
+	if tr := s.httpProxyTransport(ctx, spec); tr != nil {
 		client.Transport = tr
 	}
 	resp, err := client.Do(req)
@@ -458,12 +467,17 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil
 // (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// In a task run, a tool without a proxy of its own goes through the task's scope
+// gate, which also catches redirects that leave the approved URL.
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
+	tasks := scope.TasksFrom(ctx)
+	if len(tasks) > 0 && (spec.UseRecordingProxy || proxyStr == "") {
+		proxyStr, caFile = s.m.TaskProxy(tasks)
+	} else if spec.UseRecordingProxy {
 		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
+			proxyStr = addr
 			caFile = s.m.ProxyCACert()
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/scope"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -222,6 +223,7 @@ type Manager struct {
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	scope       *scope.Gate            // enforces task asset rules on commands and egress
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -374,6 +376,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m.scope = scope.New(m.assets, m.ProxyAddr)
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -766,6 +769,19 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
+// TaskProxy returns the egress proxy for runs acting on the given tasks: their
+// scope gate, which checks every destination and then forwards to ProxyAddr() (or
+// directly). The CA is unchanged, since the gate never terminates TLS itself.
+func (m *Manager) TaskProxy(taskIDs []int64) (addr, caCert string) {
+	return m.scope.ProxyURL(taskIDs...), m.ProxyCACert()
+}
+
+// newGuard builds the tool-call guard used by every agent: scope rules first,
+// then the intercept rules and fallback judge.
+func (m *Manager) newGuard() *guard.Guard {
+	return guard.NewWithInterceptor(m.interceptor).WithScope(m.scope)
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
@@ -803,6 +819,9 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.scope != nil {
+		m.scope.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
@@ -828,7 +847,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+func (m *Manager) taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -846,7 +865,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: m.newGuard(), notify: make(chan struct{}, 1),
 	}
 }
 
@@ -897,7 +916,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := m.taskFromPG(pt, m.pg.Exploration(pt.ExplorationID))
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1096,7 +1115,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := m.taskFromPG(pt, m.pg.Exploration(pt.ExplorationID))
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

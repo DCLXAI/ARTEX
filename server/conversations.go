@@ -16,6 +16,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/scope"
 	"github.com/Autumn-27/artex/sidequestion"
 )
 
@@ -476,9 +477,10 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 // run ends (clearing busyKey). runConversation wraps it in a goroutine for the
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
+// taskIDs are the tasks the run acts on; their scope rules then apply to it.
+func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string, taskIDs ...int64) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	s.runConversationTurn(scope.WithTasks(ctx, taskIDs...), cancel, c, msg, busyKey)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -515,6 +517,19 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 				log.Printf("[conv %d] seal retest: %v", c.ID, err)
 			}
 			return
+		}
+		// Every turn of a retest conversation, follow-ups included, is held to the
+		// scope of the task the finding came from.
+		if r != nil {
+			f, err := s.m.pg.GetFinding(r.FindingID)
+			if err != nil {
+				log.Printf("[conv %d] load retest finding: %v", c.ID, err)
+				s.finishRetest(r.ID, "failed", "漏洞所属任务读取失败，无法确认测试范围，请重新发起")
+				return
+			}
+			if f != nil && f.TaskID != nil {
+				ctx = scope.WithTasks(ctx, *f.TaskID)
+			}
 		}
 		if r != nil && r.Status == "pending" {
 			defer func() {
@@ -787,6 +802,7 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("合并触发 · 全部 · %d 条", len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   order,
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
@@ -815,7 +831,11 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	taskIDs := item.taskIDs
+	if len(taskIDs) == 0 {
+		taskIDs = []int64{item.taskID}
+	}
+	s.runConversationSync(c, msg, busyKey, taskIDs...)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

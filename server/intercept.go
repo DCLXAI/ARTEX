@@ -25,7 +25,7 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	return s.m.newGuard()
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
@@ -39,12 +39,14 @@ func (s *Server) wireInterceptReviewer() {
 				profileID = p.ID
 			}
 		}
-		if profileID == 0 {
-			return intercept.Decision{}, fmt.Errorf("未配置可用的裁判模型")
+		// No saved profile: the LLM was configured through the environment. The agents
+		// run on that provider, so the judge does too.
+		prov, _, ok := s.globalProvider()
+		if profileID != 0 {
+			prov, _, ok = s.providerForProfile(profileID)
 		}
-		prov, _, ok := s.providerForProfile(profileID)
 		if !ok {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("裁判模型 profile %d 不可用", profileID)
+			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("裁判模型不可用（profile %d）", profileID)
 		}
 		// Tag this call's usage as the "judge" lane so the config page can report
 		// how much the fallback approval has spent, separate from model profiles.

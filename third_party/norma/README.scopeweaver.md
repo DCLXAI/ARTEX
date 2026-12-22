@@ -27,11 +27,19 @@ ScopeWeaver modified these upstream files on 2026-10-25:
 - `noaadapter/tiering_test.go`: replace a disproven limitation assertion with a
   positive 40K consolidation regression, preserving the fixture and token bounds.
 
+Modified on 2026-12-22:
+
+- `tool/webfetch.go`, `tool/builtins_test.go`, `agentcore/agentcore.go`: add opt-in `ProxyOnly` /
+  `WebFetchProxyOnly`, which disables WebFetch's direct retry after a proxy
+  failure. ARTEX enforces task scope at the proxy, so that retry would bypass it.
+  Off by default; upstream behaviour is unchanged when unset.
+
 Added files are `harness/streaming_context_test.go`,
 `noa/smallwindow_defaults_test.go`, `noa/nudge_count_benefit_test.go`, and this
 README. Every modified upstream file carries an Apache section 4(b) modification
 notice. Other upstream files and module metadata remain byte-identical.
-Exported signatures and serialized formats are unchanged; the behavioral fixes
+Apart from the two added option fields, exported signatures and serialized
+formats are unchanged; the behavioral fixes
 above are intentional.
 
 ARTEX's root `go.mod` selects this source with a local `replace`. The vendored

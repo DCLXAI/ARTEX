@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/scope"
 )
 
 // RunInfo identifies WHICH run a tool call belongs to. Tool assembly only receives
@@ -33,8 +34,14 @@ func explorationID(ts *db.ExplorationStore) int64 {
 
 type runInfoKey struct{}
 
-// WithRunInfo attaches run attribution to ctx.
+// WithRunInfo attaches run attribution to ctx. For a task run it also binds the
+// task's scope rules, so every tool call made under ctx is checked against them.
+// A run without a task leaves any existing binding alone: retest and trigger
+// conversations are chat runs that the server has already bound to a task.
 func WithRunInfo(ctx context.Context, ri RunInfo) context.Context {
+	if ri.TaskID > 0 {
+		ctx = scope.WithTasks(ctx, ri.TaskID)
+	}
 	return context.WithValue(ctx, runInfoKey{}, ri)
 }
 

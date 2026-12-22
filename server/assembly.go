@@ -10,6 +10,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/scope"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -22,7 +23,9 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+// taskProxy returns the egress proxy for a run bound to tasks; the browser MCP is
+// pointed at it so page loads obey the task's scope like any other request.
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), taskProxy func(tasks []int64) (addr, caCert string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
@@ -82,6 +85,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				skillGated := gated[m.Name]
 				if !directVisible && !skillGated {
 					continue // neither directly visible nor referenced by a visible skill
+				}
+				if tasks := scope.TasksFrom(ctx); len(tasks) > 0 && taskProxy != nil && m.Name == browserMCPName {
+					addr, _ := taskProxy(tasks)
+					scoped := *m
+					scoped.Args = encodeJSON(append(stripProxyArgs(jsonStrSlice(m.Args)), "--proxy-server", addr))
+					m = &scoped
 				}
 				cl, err := connectMCP(ctx, m)
 				if err != nil {

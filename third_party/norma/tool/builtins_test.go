@@ -1,3 +1,5 @@
+// Modified by ScopeWeaver on 2026-12-22: cover WebFetch ProxyOnly.
+
 package tool
 
 import (
@@ -260,6 +262,22 @@ func TestWebFetchProxyFallback(t *testing.T) {
 	out := res.Flatten()
 	if !strings.Contains(out, "Direct OK") {
 		t.Fatalf("direct fallback should have fetched the page: %q", out)
+	}
+}
+
+// TestWebFetchProxyOnly proves ProxyOnly suppresses that retry: when the proxy
+// decides where requests may go, a dead proxy must not mean an unchecked request.
+func TestWebFetchProxyOnly(t *testing.T) {
+	reached := false
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	defer srv.Close()
+	raw, _ := json.Marshal(map[string]any{"url": srv.URL})
+	res, err := NewWebFetch(WebFetchConfig{Proxy: "http://127.0.0.1:1", ProxyOnly: true}).Call(context.Background(), raw, &ToolContext{})
+	if err != nil {
+		t.Fatalf("webfetch: %v", err)
+	}
+	if reached || !res.IsError {
+		t.Fatalf("request bypassed the proxy (reached=%v): %q", reached, res.Flatten())
 	}
 }
 

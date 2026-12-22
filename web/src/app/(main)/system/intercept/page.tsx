@@ -196,11 +196,11 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
 const FOLLOW_ACTIVE = "0"; // profile_id 0 = 跟随激活/默认配置
 
 const defaultJudge = (): JudgeConfig => ({
-  enabled: false,
+  enabled: true,
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
-  fail_action: "allow",
+  fail_action: "ask",
   ask_timeout_seconds: 300,
   ask_timeout_action: "deny",
 });

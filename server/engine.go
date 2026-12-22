@@ -877,6 +877,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
+		ectx = intercept.WithTaskContext(ectx, t.ID, "planner", laneEmit("planner", emit))
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
 		switch {
@@ -910,6 +911,15 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
 		resetPlannerTimer(heartbeat, interval)
+	}
+}
+
+// laneEmit files approval requests raised by an agent under that agent's lane,
+// next to the rest of its activity.
+func laneEmit(worker string, emit func(db.Activity)) func(db.Activity) {
+	return func(a db.Activity) {
+		a.Worker = worker
+		emit(a)
 	}
 }
 

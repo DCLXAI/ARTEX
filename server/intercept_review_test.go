@@ -74,3 +74,32 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 		t.Fatalf("wrong model input: %s", body)
 	}
 }
+
+// An LLM configured only through the environment has no saved profile. The judge
+// is on by default, so without this every unmatched call would wait for a human.
+func TestJudgeUsesEnvironmentConfiguredModel(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("test postgres not configured")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	if p, err := pg.ActiveProfile(); err != nil || p != nil {
+		t.Skipf("shared database has an active profile (%v)", err)
+	}
+	ic := intercept.New(pg)
+	s := &Server{m: &Manager{pg: pg, interceptor: ic}, llmOn: true, llmProv: &reviewCaptureProvider{}}
+	s.wireInterceptReviewer()
+	prior := ic.GetJudgeConfig()
+	defer ic.SetJudgeConfig(prior)
+	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, FailAction: "deny", AskTimeoutAction: "deny"}); err != nil {
+		t.Fatal(err)
+	}
+	dec, judged := ic.Judge(t.Context(), "Bash", json.RawMessage(`{"command":"rm probe.txt"}`))
+	if !judged || dec.Action != "ask" || dec.ModelFallback {
+		t.Fatalf("裁判未使用环境变量配置的模型：judged=%v %+v", judged, dec)
+	}
+}
